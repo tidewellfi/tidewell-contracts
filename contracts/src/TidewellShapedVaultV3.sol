@@ -333,8 +333,32 @@ contract TidewellShapedVaultV3 is TidewellShapedBase {
         internal
         returns (uint256, uint256)
     {
+        return _swapToRatioIn(id, pos, pos.tickLower, pos.tickUpper, zeroForOne, amountIn, a0, a1, route);
+    }
+
+    /// As _swapToRatio, for the range [lower, upper] (a range move swaps for its new range). A keeper swap is capped at
+    /// what the range's ratio needs plus a small margin.
+    function _swapToRatioIn(
+        uint256 id,
+        Position storage pos,
+        int24 lower,
+        int24 upper,
+        bool zeroForOne,
+        uint256 amountIn,
+        uint256 a0,
+        uint256 a1,
+        bytes memory route
+    )
+        internal
+        returns (uint256, uint256)
+    {
         if (amountIn == 0) return (a0, a1);
-        if (amountIn > (zeroForOne ? a0 : a1)) revert SwapTooLarge();
+        uint256 have = zeroForOne ? a0 : a1;
+        if (amountIn > have) revert SwapTooLarge();
+        if (!_forOwner()) {
+            (uint160 sqrtNow,,,,,,) = IUniswapV3Pool(pos.pool).slot0();
+            _checkKeeperSwap(ShapesV3.swapNeed(lower, upper, pos.shape, a0, a1, sqrtNow, zeroForOne), amountIn, have);
+        }
         _countKeeperSwap(id);
         (uint256 spent, uint256 got) = _swap(pos, zeroForOne, amountIn, route);
         emit Swapped(id, zeroForOne, spent, got);
@@ -346,13 +370,10 @@ contract TidewellShapedVaultV3 is TidewellShapedBase {
         factory.checkPrice(pos.pool);
         (uint256 f0, uint256 f1) = _collectFees(id, pos, true);
         (uint256 u0, uint256 u1) = _takeUnplaced(id);
-        // The chosen share of the fees, plus what belongs in the position but is not in it yet.
+        // The chosen share of this position's fees (all of them at 100%), plus what belongs in the position but is not
+        // in it yet. Never the pair's other ready-to-claim balance: that belongs to the owner's other positions.
         uint256 r0 = (f0 * bps) / 10_000 + u0;
         uint256 r1 = (f1 * bps) / 10_000 + u1;
-        if (bps == 10_000) {
-            // Everything goes back in (not what other positions of this vault wait for).
-            (r0, r1) = (_balance(pos.token0) - _reserved(pos.token0), _balance(pos.token1) - _reserved(pos.token1));
-        }
         _reinvest(id, pos, r0, r1, zeroForOne, amountIn, route);
     }
 
@@ -410,7 +431,7 @@ contract TidewellShapedVaultV3 is TidewellShapedBase {
         a0 += (f0 * pos.settings.compoundBps) / 10_000 + u0;
         a1 += (f1 * pos.settings.compoundBps) / 10_000 + u1;
 
-        (a0, a1) = _swapToRatio(id, pos, zeroForOne, amountIn, a0, a1, route);
+        (a0, a1) = _swapToRatioIn(id, pos, tickLower, tickUpper, zeroForOne, amountIn, a0, a1, route);
 
         (uint160 sqrtP,,,,,,) = IUniswapV3Pool(pos.pool).slot0();
         (uint256 newTokenId, uint256 used0, uint256 used1) = ShapesV3.mint(

@@ -30,7 +30,6 @@ contract DeployBundles is Script {
         TidewellBundleFactory f = new TidewellBundleFactory(
             me,
             TidewellBundleFactory.Addresses({
-                implementationV3: impl,
                 implementationV4: impl,
                 positionManager: old.positionManager(),
                 uniswapFactory: old.uniswapFactory(),
@@ -45,7 +44,7 @@ contract DeployBundles is Script {
         );
         // Paused until launch: nothing can be deposited yet.
         f.setPaused(true);
-        f.setSwapper(address(new TidewellSwapper(address(f), old.poolManager(), old.permit2(), UNIVERSAL_ROUTER)));
+        f.setSwapper(address(new TidewellSwapper(address(f), old.poolManager(), old.permit2(), UNIVERSAL_ROUTER, true)));
         f.setFee(old.feeRecipient(), old.protocolFeeBps(), old.feeDiscount());
         f.setLimits(old.maxSlippageBps(), old.maxPriceDeviationBps(), old.maxTickDeviation(), old.minCooldown());
         f.setGasRefund(old.maxGasPrice(), old.maxRefundWei(), old.refundOverheadGas());

@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: MIT
-pragma solidity ^0.8.26;
+pragma solidity 0.8.28;
 
 import {IERC20} from "@openzeppelin/contracts/token/ERC20/IERC20.sol";
 import {SafeERC20} from "@openzeppelin/contracts/token/ERC20/utils/SafeERC20.sol";
@@ -20,6 +20,9 @@ import {ITidewellFactory} from "./interfaces/ITidewell.sol";
 ///         first hands over the input; the output and anything not swapped go straight back to that vault in the
 ///         same transaction, so this contract never keeps tokens. The vault itself checks the price it got, so a bad
 ///         route can only make the swap revert.
+///         The pool set in the factory is only used when its hook is one the factory allows for positions. The swapper of
+///         LP Bundles (ownPoolOnly) never uses it: without a route, a bundle swap always stays in the pool it names,
+///         which is one of the bundle's own pools.
 contract TidewellSwapper is IUnlockCallback {
     using SafeERC20 for IERC20;
     using BalanceDeltaLibrary for BalanceDelta;
@@ -29,12 +32,15 @@ contract TidewellSwapper is IUnlockCallback {
     address public immutable permit2;
     /// Uniswap's Universal Router: the only contract a route is ever sent to.
     address public immutable router;
+    /// True for the swapper of LP Bundles: swaps without a route stay in the pool given, never the factory's swap pool.
+    bool public immutable ownPoolOnly;
 
     error NotAllowed();
     error TransferFailed();
 
-    constructor(address factory_, address poolManager_, address permit2_, address router_) {
+    constructor(address factory_, address poolManager_, address permit2_, address router_, bool ownPoolOnly_) {
         factory = ITidewellFactory(factory_);
+        ownPoolOnly = ownPoolOnly_;
         poolManager = IPoolManager(poolManager_);
         permit2 = permit2_;
         router = router_;
@@ -52,9 +58,12 @@ contract TidewellSwapper is IUnlockCallback {
             _route(Currency.unwrap(zeroForOne ? key.currency0 : key.currency1), amountIn, route);
         } else {
             PoolKey memory k = key;
-            (uint24 f, int24 sp, address h) =
-                factory.swapPool(1, Currency.unwrap(k.currency0), Currency.unwrap(k.currency1));
-            if (sp != 0) (k.fee, k.tickSpacing, k.hooks) = (f, sp, IHooks(h));
+            if (!ownPoolOnly) {
+                (uint24 f, int24 sp, address h) =
+                    factory.swapPool(1, Currency.unwrap(k.currency0), Currency.unwrap(k.currency1));
+                // Only a pool without a hook, or with a hook the factory allows for positions.
+                if (sp != 0 && (h == address(0) || factory.allowedHook(h))) (k.fee, k.tickSpacing, k.hooks) = (f, sp, IHooks(h));
+            }
             poolManager.unlock(abi.encode(msg.sender, k, zeroForOne, amountIn, limit));
         }
         _sendAll(key.currency0, msg.sender);

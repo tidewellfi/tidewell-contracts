@@ -21,8 +21,9 @@ contract DeployBoost is Script {
         string memory saved = vm.readFile(vm.envOr("MAINNET_JSON", string("../deployments/mainnet.json")));
         address reserve = vm.parseJsonAddress(saved, ".boostReserve");
         address burner = vm.parseJsonAddress(saved, ".burner");
+        address guardian = vm.parseJsonAddress(saved, ".adminSafe");
         vm.startBroadcast();
-        d = new BoostDistributor(timelock, keeper, days_ * 1 days, f, reserve, burner);
+        d = new BoostDistributor(timelock, guardian, keeper, days_ * 1 days, f, reserve, burner);
         vm.stopBroadcast();
         console.log("BoostDistributor", address(d));
         string memory k = "boost";

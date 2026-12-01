@@ -24,7 +24,8 @@ interface IBundleVaultInit {
 contract TidewellBundleFactory is Ownable2Step {
     // ---------------------------------------------------------------- hard limits
     uint256 public constant MAX_PROTOCOL_FEE_BPS = 1000; // 10% of earned fees
-    uint256 public constant MAX_DISCOUNT_BPS = 5000; // 50% off the protocol fee
+    /// The shortest average the price check accepts (busy pools fill their observations quickly).
+    uint32 public constant MIN_TWAP_WINDOW = 5 minutes;
     uint256 public constant MAX_SLIPPAGE_CAP_BPS = 500; // 5%
     uint256 public constant MAX_PRICE_DEVIATION_BPS = 500; // 5%
     int24 public constant MAX_TICK_DEVIATION_CAP = 500; // about 5%
@@ -32,10 +33,8 @@ contract TidewellBundleFactory is Ownable2Step {
     uint32 public constant MIN_COOLDOWN_FLOOR = 5 minutes;
 
     // ---------------------------------------------------------------- immutables
-    uint8 public constant KIND_V3 = 0;
     uint8 public constant KIND_V4 = 1;
 
-    address public immutable implementationV3;
     /// The bundle vault code for new vaults. The owner can set a new version for vaults made after that (until LP
     /// Bundles launch: the deploy wallet; then the 48-hour timelock). Existing vaults never change.
     address public implementationV4;
@@ -59,7 +58,7 @@ contract TidewellBundleFactory is Ownable2Step {
     uint256 public maxPriceDeviationBps = 150; // pool vs Chainlink
     int24 public maxTickDeviation = 150; // pool vs its own average, about 1.5%
     uint32 public minCooldown = 30 minutes;
-    uint16 public cardinalityTarget = 100;
+    uint16 public cardinalityTarget = 1000; // observations kept by the pools vaults use (Uniswap allows up to that)
 
     uint256 public maxGasPrice = 1 gwei;
     uint256 public maxRefundWei = 0.0005 ether;
@@ -134,7 +133,6 @@ contract TidewellBundleFactory is Ownable2Step {
     error NotBundler();
 
     struct Addresses {
-        address implementationV3;
         address implementationV4;
         address positionManager;
         address uniswapFactory;
@@ -148,12 +146,11 @@ contract TidewellBundleFactory is Ownable2Step {
         Ownable(owner_)
     {
         if (
-            a.implementationV3 == address(0) || a.implementationV4 == address(0) || a.positionManager == address(0)
+            a.implementationV4 == address(0) || a.positionManager == address(0)
                 || a.uniswapFactory == address(0) || a.poolManager == address(0) || a.positionManagerV4 == address(0)
                 || a.permit2 == address(0) || a.weth == address(0) || keeper_ == address(0) || guardian_ == address(0)
                 || feeRecipient_ == address(0)
         ) revert ZeroAddress();
-        implementationV3 = a.implementationV3;
         implementationV4 = a.implementationV4;
         positionManager = a.positionManager;
         uniswapFactory = a.uniswapFactory;
@@ -268,10 +265,11 @@ contract TidewellBundleFactory is Ownable2Step {
         }
     }
 
-    /// Average tick over the longest of 10, 2 or 0.5 minutes that the pool has history for.
+    /// Average tick over 10 minutes, or MIN_TWAP_WINDOW when the pool has less history. With less than that there is
+    /// no price check, so keeper actions wait rather than use a weaker check.
     function _averageTick(IUniswapV3Pool p) internal view returns (int24) {
-        uint32[3] memory windows = [uint32(600), 120, 30];
-        for (uint256 i; i < 3; ++i) {
+        uint32[2] memory windows = [uint32(600), MIN_TWAP_WINDOW];
+        for (uint256 i; i < 2; ++i) {
             uint32[] memory ago = new uint32[](2);
             ago[0] = windows[i];
             try p.observe(ago) returns (int56[] memory cum, uint160[] memory) {
@@ -382,6 +380,8 @@ contract TidewellBundleFactory is Ownable2Step {
     /// @notice Sets the pool vaults swap in for a pair. The keeper picks the deepest pool; the owner can too.
     function setSwapPool(uint8 kind, address t0, address t1, uint24 fee, int24 tickSpacing, address hooks) external {
         if (msg.sender != keeper && msg.sender != owner()) revert NotKeeper();
+        // Only pools whose hook was reviewed and allowed, as for positions.
+        if (hooks != address(0) && !allowedHook[hooks]) revert OutOfBounds();
         swapPool[kind][t0][t1] = SwapPool(fee, tickSpacing, hooks);
         emit SwapPoolSet(kind, t0, t1, fee, tickSpacing, hooks);
     }

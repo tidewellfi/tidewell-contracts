@@ -40,6 +40,7 @@ contract BoostTest is Test {
     Reserve reserve0;
     address carol = makeAddr("carol");
     address timelock = makeAddr("timelock");
+    address guardian = makeAddr("guardian");
     bytes32[3] pools = [bytes32(uint256(1)), bytes32(uint256(2)), bytes32(uint256(3))];
 
     function setUp() public {
@@ -48,7 +49,7 @@ contract BoostTest is Test {
         reserve0 = new Reserve(timelock, "boost-main");
         address[] memory f = new address[](1);
         f[0] = address(fac);
-        d = new BoostDistributor(timelock, op, 14 days, f, address(reserve0), burner);
+        d = new BoostDistributor(timelock, guardian, op, 14 days, f, address(reserve0), burner);
         vm.prank(timelock);
         d.setFirstStart(uint64(block.timestamp + 1 days));
         reserve = new Reserve(timelock, "boost");
@@ -101,7 +102,7 @@ contract BoostTest is Test {
     }
 
     function test_smallBalance_noRound() public {
-        BoostDistributor e = new BoostDistributor(timelock, op, 14 days, new address[](0), address(reserve0), burner);
+        BoostDistributor e = new BoostDistributor(timelock, guardian, op, 14 days, new address[](0), address(reserve0), burner);
         vm.prank(timelock);
         e.setFirstStart(uint64(block.timestamp));
         vm.deal(address(e), 0.03 ether);
@@ -117,7 +118,7 @@ contract BoostTest is Test {
         vm.prank(timelock);
         vm.expectRevert(BoostDistributor.BadInput.selector);
         d.setFirstStart(1);
-        BoostDistributor e = new BoostDistributor(timelock, op, 14 days, new address[](0), address(reserve0), burner);
+        BoostDistributor e = new BoostDistributor(timelock, guardian, op, 14 days, new address[](0), address(reserve0), burner);
         vm.prank(op);
         vm.expectRevert(BoostDistributor.TooEarly.selector); // no start date set
         e.startRound(pools);
@@ -164,7 +165,7 @@ contract BoostTest is Test {
         (w, a) = _one(alice, 0.09 ether);
         vm.prank(op);
         d.credit(id, 0, w, a);
-        assertEq(d.claimable(alice), 0.09 ether);
+        assertEq(_owed(alice), 0.09 ether);
     }
 
     function test_budget_neverExceeded_manyWallets() public {
@@ -187,11 +188,12 @@ contract BoostTest is Test {
         (address[] memory w, uint256[] memory a) = _one(alice, 0.05 ether);
         vm.prank(op);
         d.credit(id, 2, w, a);
+        skip(2 days); // credits mature
         uint256 before = alice.balance;
         vm.prank(alice);
         d.claim();
         assertEq(alice.balance - before, 0.05 ether);
-        assertEq(d.claimable(alice), 0);
+        assertEq(_owed(alice), 0);
         assertEq(d.committed(), 1.5 ether - 0.05 ether);
         vm.prank(alice);
         vm.expectRevert(BoostDistributor.NothingToClaim.selector);
@@ -204,6 +206,7 @@ contract BoostTest is Test {
         (address[] memory w, uint256[] memory a) = _one(alice, 0.05 ether);
         vm.prank(op);
         d.credit(id, 0, w, a);
+        skip(2 days); // credits mature
         MockVault mine = new MockVault(alice);
         MockVault other = new MockVault(bob);
         MockVault fake = new MockVault(alice);
@@ -259,9 +262,10 @@ contract BoostTest is Test {
         (address[] memory w, uint256[] memory a) = _one(address(r), 0.01 ether);
         vm.prank(op);
         d.credit(id, 0, w, a);
+        skip(2 days); // credits mature
         vm.expectRevert(BoostDistributor.TransferFailed.selector);
         r.go(d);
-        assertEq(d.claimable(address(r)), 0.01 ether);
+        assertEq(_owed(address(r)), 0.01 ether);
     }
 
     function test_reentrancy() public {
@@ -271,9 +275,10 @@ contract BoostTest is Test {
         (address[] memory w, uint256[] memory a) = _one(address(r), 0.01 ether);
         vm.prank(op);
         d.credit(id, 0, w, a);
+        skip(2 days); // credits mature
         r.go();
         assertEq(address(r).balance, 0.01 ether);
-        assertEq(d.claimable(address(r)), 0);
+        assertEq(_owed(address(r)), 0);
     }
 
     function test_cannotTakeMoreThanFunded_invariant() public {
@@ -290,7 +295,7 @@ contract BoostTest is Test {
         }
         uint256 bal = address(d).balance;
         uint256 owed;
-        for (uint256 s; s < 3; s++) for (uint256 i; i < 5; i++) owed += d.claimable(address(uint160(1000 + s * 10 + i)));
+        for (uint256 s; s < 3; s++) for (uint256 i; i < 5; i++) owed += _owed(address(uint160(1000 + s * 10 + i)));
         assertLe(owed, bal);
         assertEq(owed, 1.5 ether);
     }
@@ -317,7 +322,7 @@ contract BoostTest is Test {
 
     function test_release_burnerRejects_staysFree() public {
         Rejecter rej = new Rejecter();
-        BoostDistributor e = new BoostDistributor(timelock, op, 14 days, new address[](0), address(reserve0), address(rej));
+        BoostDistributor e = new BoostDistributor(timelock, guardian, op, 14 days, new address[](0), address(reserve0), address(rej));
         vm.deal(address(e), 5 ether);
         vm.prank(timelock);
         e.setFirstStart(uint64(block.timestamp));
@@ -359,8 +364,81 @@ contract BoostTest is Test {
 
     function test_constructor_rejectsZero() public {
         vm.expectRevert(BoostDistributor.BadInput.selector);
-        new BoostDistributor(timelock, op, 14 days, new address[](0), address(0), burner);
+        new BoostDistributor(timelock, guardian, op, 14 days, new address[](0), address(0), burner);
         vm.expectRevert(BoostDistributor.BadInput.selector);
-        new BoostDistributor(timelock, op, 14 days, new address[](0), address(reserve0), address(0));
+        new BoostDistributor(timelock, guardian, op, 14 days, new address[](0), address(reserve0), address(0));
+    }
+
+    function _owed(address w) internal view returns (uint256) {
+        (uint256 ready, uint256 maturing,) = d.creditsOf(w);
+        return ready + maturing;
+    }
+
+    // ------------------------------------------------------------ audit fix CW-002 (3)
+
+    /// A credit matures one to two days after it was made; until then it cannot be claimed.
+    function test_audit_creditsMature() public {
+        uint256 id = _start();
+        vm.warp(block.timestamp + 14 days);
+        (address[] memory w, uint256[] memory a) = _one(alice, 0.05 ether);
+        vm.prank(op);
+        d.credit(id, 0, w, a);
+        (uint256 ready, uint256 maturing, uint256 at) = d.creditsOf(alice);
+        assertEq(ready, 0);
+        assertEq(maturing, 0.05 ether);
+        assertGt(at, block.timestamp + 1 days - 1);
+        vm.prank(alice);
+        vm.expectRevert(BoostDistributor.NothingToClaim.selector);
+        d.claim();
+        vm.warp(at);
+        vm.prank(alice);
+        d.claim();
+        assertEq(alice.balance, 0.05 ether);
+    }
+
+    /// The guardian cancels a stolen operator's unmatured credits and takes its rights away; the ETH stays free.
+    function test_audit_guardianStopsStolenOperator() public {
+        uint256 id = _start();
+        vm.warp(block.timestamp + 14 days);
+        address thief = makeAddr("thief");
+        (address[] memory w, uint256[] memory a) = _one(thief, 0.09 ether);
+        vm.prank(op);
+        d.credit(id, 0, w, a);
+        uint256 freeBefore = d.free();
+        vm.prank(alice);
+        vm.expectRevert(BoostDistributor.NotGuardian.selector);
+        d.cancelUnmatured(w);
+        vm.prank(guardian);
+        d.cancelUnmatured(w);
+        assertEq(d.free(), freeBefore + 0.09 ether, "back to free ETH");
+        assertEq(_owed(thief), 0);
+        vm.prank(guardian);
+        d.revokeOperator();
+        vm.prank(op);
+        vm.expectRevert(BoostDistributor.NotOperator.selector);
+        d.credit(id, 0, w, a);
+        skip(3 days);
+        vm.prank(thief);
+        vm.expectRevert(BoostDistributor.NothingToClaim.selector);
+        d.claim();
+    }
+
+    /// Credits on many days: only two days are ever maturing; older ones are ready.
+    function test_audit_creditsOverManyDays() public {
+        uint256 id = _start();
+        uint256 t = block.timestamp;
+        for (uint256 i; i < 6; i++) {
+            t += 1 days;
+            vm.warp(t);
+            (address[] memory w, uint256[] memory a) = _one(alice, 0.001 ether);
+            vm.prank(op);
+            d.credit(id, 0, w, a);
+        }
+        (uint256 ready, uint256 maturing,) = d.creditsOf(alice);
+        assertEq(ready + maturing, 0.006 ether);
+        assertLe(maturing, 0.002 ether);
+        vm.prank(alice);
+        d.claim();
+        assertEq(alice.balance, ready);
     }
 }

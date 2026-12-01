@@ -146,6 +146,16 @@ library ShapesV3 {
         }
     }
 
+    /// How much of the input token a keeper swap may need for the range's ratio (Shapes.swapNeed), as an external
+    /// function so the vaults stay under the contract size limit.
+    function swapNeed(int24 lower, int24 upper, uint8 shape, uint256 a0, uint256 a1, uint160 sqrtP, bool zeroForOne)
+        external
+        pure
+        returns (uint256)
+    {
+        return Shapes.swapNeed(lower, upper, shape, a0, a1, sqrtP, zeroForOne);
+    }
+
     /// Collects everything owed to every band (only ever fees: every decrease collects its own amounts).
     function collect(uint256 firstId, uint256 n, address npm) external returns (uint256 c0, uint256 c1) {
         for (uint256 i; i < n; ++i) {

@@ -176,6 +176,7 @@ contract TidewellBundler is Ownable2Step, ReentrancyGuardTransient {
     error Paused();
     error NotAllowed();
     error TransferFailed();
+    error AlreadyMigrated();
 
     constructor(address owner_, address factory_, address usdg_, address tide_) Ownable(owner_) {
         if (factory_ == address(0) || usdg_ == address(0)) revert BadBundle();
@@ -186,6 +187,9 @@ contract TidewellBundler is Ownable2Step, ReentrancyGuardTransient {
     }
 
     receive() external payable {}
+
+    /// Set once the bundles and holdings of an earlier bundler were copied in (see migrate).
+    bool public migrated;
 
     // ---------------------------------------------------------------- views
 
@@ -299,6 +303,8 @@ contract TidewellBundler is Ownable2Step, ReentrancyGuardTransient {
         _acting = msg.sender;
         address vault = factory.vaultFor(msg.sender);
         Holding storage h = _holdings[vault][id];
+        // A holding whose positions the owner all closed in the vault himself is gone: it starts afresh.
+        if (h.ids.length != 0 && _liveCount(vault, h) == 0) _drop(vault, id, msg.sender);
         bool fresh = h.ids.length == 0;
         if (fresh) {
             _held[vault].push(id);
@@ -357,7 +363,9 @@ contract TidewellBundler is Ownable2Step, ReentrancyGuardTransient {
         uint256 value = c0 == address(0) ? a0 : 0;
         if (c0 != address(0) && a0 > 0) IERC20(c0).safeTransfer(vault, a0);
         if (a1 > 0) IERC20(c1).safeTransfer(vault, a1);
-        if (fresh) {
+        // A new position for a fresh holding, and for a leg whose position the owner closed in the vault himself.
+        bool gone = !fresh && !_live(vault, h.ids[i]);
+        if (fresh || gone) {
             TidewellBundleVault.OpenParams memory p = TidewellBundleVault.OpenParams({
                 key: leg.key,
                 tickLower: li.tickLower,
@@ -369,7 +377,9 @@ contract TidewellBundler is Ownable2Step, ReentrancyGuardTransient {
                 shape: leg.shape,
                 settings: leg.settings
             });
-            h.ids.push(TidewellBundleVault(payable(vault)).openFor{value: value}(p, fee));
+            uint256 pid = TidewellBundleVault(payable(vault)).openFor{value: value}(p, fee);
+            if (fresh) h.ids.push(pid);
+            else h.ids[i] = pid;
         } else {
             TidewellBundleVault(payable(vault)).addFor{value: value}(h.ids[i], a0, a1, li.sqrtPriceMin, li.sqrtPriceMax);
         }
@@ -390,10 +400,13 @@ contract TidewellBundler is Ownable2Step, ReentrancyGuardTransient {
         uint256 n = h.ids.length;
         if (n == 0) revert NotHeld();
         _acting = msg.sender;
+        uint256 live;
         for (uint256 i; i < n; ++i) {
+            if (!_live(vault, h.ids[i])) continue; // closed by the owner in the vault himself
             TidewellBundleVault(payable(vault)).takeOut(h.ids[i], share);
+            ++live;
         }
-        if (share == SHARE_ALL) _drop(vault, id, msg.sender);
+        if (share == SHARE_ALL || live == 0) _drop(vault, id, msg.sender);
         uint256 out = _swapOut(swaps, toEth);
         if (out < minOut) revert TooLittle(out, minOut);
         _sweep(id, msg.sender, toEth);
@@ -416,7 +429,7 @@ contract TidewellBundler is Ownable2Step, ReentrancyGuardTransient {
         TidewellBundleVault v = TidewellBundleVault(payable(vault));
         Leg[] storage L = _legs[id];
         for (uint256 i; i < n; ++i) {
-            v.collect(h.ids[i]);
+            if (_live(vault, h.ids[i])) v.collect(h.ids[i]);
         }
         for (uint256 i; i < L.length; ++i) {
             _takeReady(v, Currency.unwrap(L[i].key.currency0), keepWei);
@@ -437,6 +450,7 @@ contract TidewellBundler is Ownable2Step, ReentrancyGuardTransient {
         if (n == 0 || c.length != n) revert NotHeld();
         _acting = msg.sender;
         for (uint256 i; i < n; ++i) {
+            if (!_live(vault, h.ids[i])) continue; // closed by the owner in the vault himself
             TidewellBundleVault(payable(vault)).compoundNow(
                 h.ids[i], c[i].sqrtPriceMin, c[i].sqrtPriceMax, c[i].zeroForOne, c[i].amountIn, c[i].route
             );
@@ -467,12 +481,18 @@ contract TidewellBundler is Ownable2Step, ReentrancyGuardTransient {
         uint160[] memory price = new uint160[](n);
         // A position either gives or receives in one rebalance, never both: value cannot go back and forth.
         uint8[] memory role = new uint8[](n); // 1 gives, 2 receives
+        // What each position gives over this whole rebalance (1e18 = all of it): never more than MAX_MOVE_SHARE.
+        uint256[] memory given = new uint256[](n);
         for (uint256 m; m < moves.length; ++m) {
             Move calldata mv = moves[m];
             if (mv.from >= n || mv.to >= n || mv.from == mv.to) revert BadAmount();
             if (mv.share == 0 || mv.share > MAX_MOVE_SHARE) revert BadAmount();
             if (role[mv.from] == 2 || role[mv.to] == 1) revert BadAmount();
+            if (!_live(vault, h.ids[mv.from]) || !_live(vault, h.ids[mv.to])) revert NotHeld();
             (role[mv.from], role[mv.to]) = (1, 2);
+            // Each move takes `share` of what is left of the position.
+            given[mv.from] += Math.mulDiv(SHARE_ALL - given[mv.from], mv.share, SHARE_ALL);
+            if (given[mv.from] > MAX_MOVE_SHARE) revert BadAmount();
         }
         for (uint256 m; m < moves.length; ++m) {
             _move(vault, h, L, moves[m], price);
@@ -549,6 +569,37 @@ contract TidewellBundler is Ownable2Step, ReentrancyGuardTransient {
     }
 
     // ---------------------------------------------------------------- owner
+
+    /// @notice Copies every bundle and the holdings of `vaults` from an earlier bundler, once, before this one is used
+    ///         (bundle ids, makers, rules and positions stay the same). Done by the deployer before ownership goes to
+    ///         the timelock.
+    function migrate(address old, address[] calldata vaults) external onlyOwner {
+        if (migrated || bundleCount != 0) revert AlreadyMigrated();
+        migrated = true;
+        TidewellBundler o = TidewellBundler(payable(old));
+        uint256 count = o.bundleCount();
+        for (uint256 id = 1; id <= count; ++id) {
+            (address maker, uint32 created, uint32 holders, bool official, bool listed, bool isTide, Rules memory rules) =
+                o.bundles(id);
+            bundles[id] = Bundle(maker, created, holders, official, listed, isTide, rules);
+            Leg[] memory legs = o.legsOf(id);
+            for (uint256 i; i < legs.length; ++i) {
+                _legs[id].push(legs[i]);
+            }
+            emit BundleCreated(id, maker, official, isTide);
+        }
+        bundleCount = count;
+        for (uint256 v; v < vaults.length; ++v) {
+            uint256[] memory held = o.heldBy(vaults[v]);
+            for (uint256 j; j < held.length; ++j) {
+                (uint32 last, uint256[] memory ids) = o.holdingOf(vaults[v], held[j]);
+                Holding storage h = _holdings[vaults[v]][held[j]];
+                h.lastRebalance = last;
+                h.ids = ids;
+                _held[vaults[v]].push(held[j]);
+            }
+        }
+    }
 
     /// @notice Recovers tokens sent to this contract by mistake (it never keeps any of its own between transactions).
     function rescueTokens(address token, address to) external onlyOwner {
@@ -654,6 +705,17 @@ contract TidewellBundler is Ownable2Step, ReentrancyGuardTransient {
 
     function _back(address vault, address token) internal {
         _sendTo(token, vault, _bal(token));
+    }
+
+    /// True while a position still exists in the vault (the owner can close positions there himself).
+    function _live(address vault, uint256 pid) internal view returns (bool) {
+        return TidewellBundleVault(payable(vault)).getPosition(pid).tokenId != 0;
+    }
+
+    function _liveCount(address vault, Holding storage h) internal view returns (uint256 live) {
+        for (uint256 i; i < h.ids.length; ++i) {
+            if (_live(vault, h.ids[i])) ++live;
+        }
     }
 
     function _drop(address vault, uint256 id, address user) internal {

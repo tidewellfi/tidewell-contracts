@@ -24,6 +24,9 @@ abstract contract TidewellShapedBase is ReentrancyGuardTransient {
     uint8 public constant MAX_RULE = 4;
     uint32 public constant KEEPER_COMPOUND_COOLDOWN = 4 hours;
     uint8 public constant KEEPER_SWAPS_PER_DAY = 4;
+    /// A keeper swap may be at most what the range's ratio needs plus this margin (and 1% of the input token held),
+    /// so even a stolen keeper key cannot swap a whole position back and forth.
+    uint16 public constant KEEPER_SWAP_MARGIN_BPS = 1000;
 
     struct SwapWindow {
         uint32 start; // start of the current 24-hour window
@@ -346,9 +349,21 @@ abstract contract TidewellShapedBase is ReentrancyGuardTransient {
         if (width % (spacing * int24(int256(bands))) != 0) revert BadRange();
     }
 
+    /// True when the call is the owner's own (the bundle vault also counts the bundler acting for the owner).
+    function _forOwner() internal view virtual returns (bool) {
+        return msg.sender == owner;
+    }
+
+    /// Caps a keeper swap at what the range's ratio needs (`need`) plus KEEPER_SWAP_MARGIN_BPS and 1% of the input
+    /// token held (`have`, for rounding on small amounts). The owner is not limited.
+    function _checkKeeperSwap(uint256 need, uint256 amountIn, uint256 have) internal view {
+        if (_forOwner()) return;
+        if (amountIn > need + (need * KEEPER_SWAP_MARGIN_BPS) / 10_000 + have / 100) revert SwapTooLarge();
+    }
+
     /// Counts a keeper swap for a position; reverts past KEEPER_SWAPS_PER_DAY in 24 hours. The owner is not limited.
     function _countKeeperSwap(uint256 id) internal {
-        if (msg.sender == owner) return;
+        if (_forOwner()) return;
         SwapWindow storage w = keeperSwaps[id];
         if (block.timestamp >= uint256(w.start) + 1 days) {
             w.start = uint32(block.timestamp);

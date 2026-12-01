@@ -63,6 +63,8 @@ interface IPonsLaunchFactory {
 ///         here is burned directly.
 ///         Everything is paid out in ETH: the keeper converts other tokens (mostly USDG) to ETH first, through the
 ///         token's Uniswap v3 pool with WETH, checked against Chainlink or the pool's own average price.
+///         Referral rewards earned in TIDE, and in tokens the owner marked as paid in kind (tokens with no route to ETH),
+///         are paid to the referrer in that token itself; all others in ETH once converted.
 /// @dev The owner is the 48-hour timelock of the admin Safe. It can change the destinations and the split within hard
 ///      limits, never take money out for itself. Revenue is kept per token; address zero is ETH.
 contract RevenueRouter is IRevenueSink, IUnlockCallback, Ownable2Step, ReentrancyGuardTransient {
@@ -129,6 +131,9 @@ contract RevenueRouter is IRevenueSink, IUnlockCallback, Ownable2Step, Reentranc
     mapping(address token => uint256) public referralEth;
 
     uint256 public referralEthTotal;
+    /// Tokens with no route to ETH (no WETH pool, no Chainlink feed): their referral rewards are paid in the token
+    /// itself, and their revenue can be moved to the safety fund (sweepInKind). Set by the owner (timelocked).
+    mapping(address token => bool) public inKind;
     address internal transient _swapPool;
     bool internal transient _unlocking;
 
@@ -146,6 +151,8 @@ contract RevenueRouter is IRevenueSink, IUnlockCallback, Ownable2Step, Reentranc
     event PonsSet(address escrow, address hook, address factory, address tide);
     event Converted(address indexed token, uint256 amountIn, uint256 ethOut);
     event ConvertSlippageSet(uint256 bps);
+    event InKindSet(address indexed token, bool inKind);
+    event InKindSwept(address indexed token, uint256 amount, address to);
 
     error NotVault();
     error ZeroAddress();
@@ -265,13 +272,22 @@ contract RevenueRouter is IRevenueSink, IUnlockCallback, Ownable2Step, Reentranc
         emit Distributed(token, amount, s);
     }
 
-    /// @notice Sends the caller's referral rewards in ETH. `tokens` lists the tokens the rewards were earned in
-    ///         (address zero for ETH); rewards earned in other tokens become claimable once they are converted.
+    /// @notice Sends the caller's referral rewards. `tokens` lists the tokens the rewards were earned in (address zero
+    ///         for ETH). Rewards in TIDE and in tokens paid in kind are sent in that token; rewards in other tokens are
+    ///         paid in ETH once they are converted.
     function claimReferral(address[] calldata tokens) external nonReentrant returns (uint256 eth) {
         for (uint256 i; i < tokens.length; ++i) {
             address token = tokens[i];
             uint256 owed = referralOwed[msg.sender][token];
             if (owed == 0) continue;
+            if (paidInKind(token)) {
+                // Never converted, so every owed unit is still in referralTotal: the books stay balanced.
+                referralOwed[msg.sender][token] = 0;
+                referralTotal[token] -= owed;
+                _send(token, msg.sender, owed);
+                emit ReferralClaimed(msg.sender, token, owed);
+                continue;
+            }
             if (token == address(0)) {
                 referralOwed[msg.sender][token] = 0;
                 referralTotal[token] -= owed;
@@ -292,10 +308,16 @@ contract RevenueRouter is IRevenueSink, IUnlockCallback, Ownable2Step, Reentranc
         _send(address(0), msg.sender, eth);
     }
 
-    /// @notice Referral rewards of `referrer` in ETH that can be claimed now, for one source token.
+    /// @notice True when referral rewards in `token` are paid in that token itself (TIDE, and tokens marked in kind).
+    function paidInKind(address token) public view returns (bool) {
+        return token != address(0) && (token == tide || inKind[token]);
+    }
+
+    /// @notice Referral rewards of `referrer` that can be claimed now, for one source token: in ETH, or in the token
+    ///         itself when it is paid in kind (paidInKind).
     function claimableReferral(address referrer, address token) external view returns (uint256) {
         uint256 owed = referralOwed[referrer][token];
-        if (token == address(0)) return owed;
+        if (token == address(0) || paidInKind(token)) return owed;
         uint256 units = owed < referralConverted[token] ? owed : referralConverted[token];
         return units == 0 ? 0 : Math.mulDiv(units, referralEth[token], referralConverted[token]);
     }
@@ -306,7 +328,7 @@ contract RevenueRouter is IRevenueSink, IUnlockCallback, Ownable2Step, Reentranc
     ///         other tokens are swapped in their Uniswap v3 pool with WETH of the given fee tier.
     function convert(address token, uint24 poolFee) external nonReentrant returns (uint256 ethOut) {
         if (msg.sender != checks.keeper()) revert NotKeeper();
-        if (token == address(0) || token == tide) revert UnknownPool();
+        if (token == address(0) || paidInKind(token)) revert UnknownPool();
         uint256 amountIn = pending[token] + referralTotal[token];
         if (amountIn == 0) return 0;
         address weth = checks.weth();
@@ -326,7 +348,7 @@ contract RevenueRouter is IRevenueSink, IUnlockCallback, Ownable2Step, Reentranc
     ///         feed is fresh (for Stock Tokens: on trading days).
     function convertV4(address token, PoolKey calldata key) external nonReentrant returns (uint256 ethOut) {
         if (msg.sender != checks.keeper()) revert NotKeeper();
-        if (token == address(0) || token == tide || token == checks.weth()) revert UnknownPool();
+        if (token == address(0) || paidInKind(token) || token == checks.weth()) revert UnknownPool();
         address c0 = Currency.unwrap(key.currency0);
         address c1 = Currency.unwrap(key.currency1);
         address other = c0 == token ? c1 : c0;
@@ -476,6 +498,23 @@ contract RevenueRouter is IRevenueSink, IUnlockCallback, Ownable2Step, Reentranc
         if (allowed) _addFactory(factory_);
         else isFactory[factory_] = false;
         emit FactorySet(factory_, allowed);
+    }
+
+    /// @notice Marks a token with no route to ETH as paid in kind (see inKind). Not for ETH or TIDE.
+    function setInKind(address token, bool on) external onlyOwner {
+        if (token == address(0) || token == tide) revert UnknownPool();
+        inKind[token] = on;
+        emit InKindSet(token, on);
+    }
+
+    /// @notice Moves the revenue waiting in a token that is paid in kind to the safety fund (referral rewards in it stay
+    ///         here for the referrers).
+    function sweepInKind(address token) external onlyOwner nonReentrant {
+        if (!inKind[token]) revert UnknownPool();
+        uint256 amount = pending[token];
+        pending[token] = 0;
+        _send(token, safetyFund, amount);
+        emit InKindSwept(token, amount, safetyFund);
     }
 
     function setExpansionReserve(address reserve) external onlyOwner {

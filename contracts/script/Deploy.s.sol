@@ -73,7 +73,7 @@ abstract contract TidewellDeploy is Script {
         );
         // Vault swaps run through the swapper, in the deepest pool the keeper sets per pair.
         d.factory.setSwapper(
-            address(new TidewellSwapper(address(d.factory), c.v4PoolManager, c.permit2, UNIVERSAL_ROUTER))
+            address(new TidewellSwapper(address(d.factory), c.v4PoolManager, c.permit2, UNIVERSAL_ROUTER, false))
         );
         d.referrals = new ReferralRegistry(address(d.factory));
         d.factory.setReferrals(address(d.referrals));
@@ -127,7 +127,7 @@ abstract contract TidewellDeploy is Script {
             old.guardian(),
             old.feeRecipient()
         );
-        f2.setSwapper(address(new TidewellSwapper(address(f2), old.poolManager(), old.permit2(), UNIVERSAL_ROUTER)));
+        f2.setSwapper(address(new TidewellSwapper(address(f2), old.poolManager(), old.permit2(), UNIVERSAL_ROUTER, false)));
         f2.setFee(old.feeRecipient(), old.protocolFeeBps(), old.feeDiscount());
         f2.setLimits(old.maxSlippageBps(), old.maxPriceDeviationBps(), old.maxTickDeviation(), old.minCooldown());
         f2.setGasRefund(old.maxGasPrice(), old.maxRefundWei(), old.refundOverheadGas());
@@ -173,7 +173,7 @@ abstract contract TidewellDeploy is Script {
             old.guardian(),
             old.feeRecipient()
         );
-        f.setSwapper(address(new TidewellSwapper(address(f), old.poolManager(), old.permit2(), UNIVERSAL_ROUTER)));
+        f.setSwapper(address(new TidewellSwapper(address(f), old.poolManager(), old.permit2(), UNIVERSAL_ROUTER, false)));
         f.setFee(old.feeRecipient(), old.protocolFeeBps(), old.feeDiscount());
         uint256 slip = old.maxSlippageBps() < MAX_SLIPPAGE_SHAPED ? old.maxSlippageBps() : MAX_SLIPPAGE_SHAPED;
         f.setLimits(slip, old.maxPriceDeviationBps(), old.maxTickDeviation(), old.minCooldown());

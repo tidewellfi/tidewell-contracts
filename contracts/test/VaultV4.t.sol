@@ -16,6 +16,7 @@ import {StateLibrary} from "@uniswap/v4-core/src/libraries/StateLibrary.sol";
 import {TickMath} from "@uniswap/v4-core/src/libraries/TickMath.sol";
 import {TidewellFactory} from "../src/TidewellFactory.sol";
 import {TidewellSwapper} from "../src/TidewellSwapper.sol";
+import {KeeperGuard} from "../src/KeeperGuard.sol";
 import {TidewellVaultBase} from "../src/TidewellVaultBase.sol";
 import {TidewellVaultV3} from "../src/TidewellVaultV3.sol";
 import {TidewellVaultV4, IPositionManagerV4} from "../src/TidewellVaultV4.sol";
@@ -137,7 +138,7 @@ contract VaultV4Test is Test {
         factory.setTokenCap(address(usdg), 50_000_000e6);
         mockRouter = new MockRouter(permit2);
         vm.deal(address(mockRouter), 1_000 ether);
-        factory.setSwapper(address(new TidewellSwapper(address(factory), address(pm), permit2, address(mockRouter))));
+        factory.setSwapper(address(new TidewellSwapper(address(factory), address(pm), permit2, address(mockRouter), false)));
 
         ethKey = PoolKey(Currency.wrap(address(0)), Currency.wrap(address(usdg)), 3000, 60, IHooks(address(0)));
         pm.initialize(ethKey, _sqrtPrice(2500e6, 1e18));
@@ -1190,5 +1191,77 @@ contract VaultV4Test is Test {
         vm.prank(stranger);
         vm.expectRevert(ReferralRegistry.NotFactory.selector);
         reg.setReferrerByCodeFor(makeAddr("x"), bytes8("tidewell"));
+    }
+
+    // ------------------------------------------------------------ audit fix CW-002: the keeper behind KeeperGuard
+
+    function _guard() internal returns (KeeperGuard g, address op) {
+        op = makeAddr("operator");
+        address[] memory fs = new address[](1);
+        fs[0] = address(factory);
+        g = new KeeperGuard(address(this), op, guardian, address(weth), fs, new address[](0));
+        factory.setKeeper(address(g));
+    }
+
+    function test_audit_guard_limitsTheKeeper() public {
+        (KeeperGuard g, address op) = _guard();
+        uint256 id = _openEth();
+        _tradeEth(3);
+        // Only the operator; only vault actions (or listed contracts).
+        vm.expectRevert(KeeperGuard.NotOperator.selector);
+        g.exec(address(vault), abi.encodeWithSignature("poke(uint256)", id));
+        vm.prank(op);
+        vm.expectRevert(KeeperGuard.NotAllowed.selector);
+        g.exec(address(factory), abi.encodeWithSignature("setPaused(bool)", true));
+        vm.prank(op);
+        vm.expectRevert(KeeperGuard.NotAllowed.selector);
+        g.exec(address(vault), abi.encodeWithSignature("claim(address,uint256)", address(0), 0));
+        // poke once until used
+        vm.prank(op);
+        g.exec(address(vault), abi.encodeWithSignature("poke(uint256)", id));
+        vm.prank(op);
+        vm.expectRevert(KeeperGuard.TooSoon.selector);
+        g.exec(address(vault), abi.encodeWithSignature("poke(uint256)", id));
+        skip(61);
+        // refunds go on to the operator
+        vm.txGasPrice(0.1 gwei);
+        vm.prank(op);
+        g.exec(address(vault), abi.encodeWithSignature("compound(uint256,bool,uint256,bytes)", id, false, uint256(0), bytes("")));
+        assertGt(op.balance, 0, "refund passed on");
+        assertEq(address(g).balance, 0, "guard keeps nothing");
+        // compound: once per 4 hours, whatever the vault allows
+        vm.prank(op);
+        g.exec(address(vault), abi.encodeWithSignature("poke(uint256)", id));
+        skip(61);
+        vm.prank(op);
+        vm.expectRevert(KeeperGuard.TooSoon.selector);
+        g.exec(address(vault), abi.encodeWithSignature("compound(uint256,bool,uint256,bytes)", id, false, uint256(0), bytes("")));
+        // the guardian takes the operator's rights away at once
+        vm.prank(guardian);
+        g.revokeOperator();
+        vm.prank(op);
+        vm.expectRevert(KeeperGuard.NotOperator.selector);
+        g.exec(address(vault), abi.encodeWithSignature("poke(uint256)", id));
+    }
+
+    function test_audit_guard_swapsPerDay() public {
+        (KeeperGuard g, address op) = _guard();
+        uint256 id = _openEth();
+        int24 base = _floor(_tick(ethKey), 60);
+        uint256 t = block.timestamp;
+        for (uint256 k; k < 5; ++k) {
+            t += 4 hours + 1;
+            vm.warp(t);
+            vm.prank(op);
+            g.exec(address(vault), abi.encodeWithSignature("poke(uint256)", id));
+            t += 61;
+            vm.warp(t);
+            bytes memory call = abi.encodeWithSignature(
+                "rebalance(uint256,int24,int24,bool,uint256,bytes)", id, base - 600, base + 600, false, uint256(1e3), bytes("")
+            );
+            vm.prank(op);
+            if (k == 4) vm.expectRevert(); // the fifth swap in 24 hours (the guard or the vault refuses it)
+            g.exec(address(vault), call);
+        }
     }
 }

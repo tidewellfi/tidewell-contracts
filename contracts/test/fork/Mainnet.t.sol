@@ -153,7 +153,7 @@ contract MainnetForkTest is Test {
             address(this),
             team
         );
-        factory.setSwapper(address(new TidewellSwapper(address(factory), V4_PM, PERMIT2, 0x204FAca1764B154221e35c0d20aBb3c525710498)));
+        factory.setSwapper(address(new TidewellSwapper(address(factory), V4_PM, PERMIT2, 0x204FAca1764B154221e35c0d20aBb3c525710498, false)));
         reg = new ReferralRegistry(address(factory));
         router = new RevenueRouter(address(this), address(reg), address(factory), team, team, team, team, team);
         factory.setFee(address(router), 200, address(reg));

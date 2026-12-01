@@ -127,6 +127,19 @@ contract TidewellBundleVault is TidewellShapedBase {
         _;
     }
 
+    /// The owner, or the bundler acting for him (the owner's own bundle compound is not limited as a keeper swap; the
+    /// bundler's keeper rebalance does not swap in this vault).
+    function _forOwner() internal view override returns (bool) {
+        if (msg.sender == owner) return true;
+        address b = IBundleFactoryView(address(factory)).bundler();
+        return msg.sender == b && IBundlerActing(b).actingFor() == owner;
+    }
+
+    /// @notice True while the position exists (the bundler skips positions the owner closed himself).
+    function exists(uint256 id) external view returns (bool) {
+        return _positions[id].tokenId != 0;
+    }
+
     /// The owner, or the bundler acting for him.
     modifier onlyOwnerOrBundler() {
         if (msg.sender != owner) {
@@ -323,8 +336,14 @@ contract TidewellBundleVault is TidewellShapedBase {
     // ---------------------------------------------------------------- keeper (or owner)
 
     /// @notice Records the current pool price, the first step of the price check for pools without Chainlink feeds.
+    ///         The keeper can record a new price only once the last one was used by an action or has expired, so it
+    ///         cannot call this (and be refunded gas) over and over.
     function poke(uint256 id) external onlyOwnerOrKeeper whenNotPaused nonReentrant refundGas {
         Position storage pos = _get(id);
+        if (!_forOwner()) {
+            uint32 at = pokes[id].at;
+            if (at != 0 && block.timestamp <= uint256(at) + POKE_MAX_AGE) revert TooSoon();
+        }
         (, int24 tick,,) = _pm().getSlot0(pos.key.toId());
         pokes[id] = Poke(tick, uint32(block.timestamp));
         emit Poked(id, tick);
@@ -390,8 +409,31 @@ contract TidewellBundleVault is TidewellShapedBase {
         internal
         returns (uint256, uint256)
     {
+        return _swapToRatioIn(id, pos, pos.tickLower, pos.tickUpper, zeroForOne, amountIn, a0, a1, route);
+    }
+
+    /// As _swapToRatio, for the range [lower, upper] (a range move swaps for its new range).
+    function _swapToRatioIn(
+        uint256 id,
+        Position storage pos,
+        int24 lower,
+        int24 upper,
+        bool zeroForOne,
+        uint256 amountIn,
+        uint256 a0,
+        uint256 a1,
+        bytes memory route
+    )
+        internal
+        returns (uint256, uint256)
+    {
         if (amountIn == 0) return (a0, a1);
-        if (amountIn > (zeroForOne ? a0 : a1)) revert SwapTooLarge();
+        uint256 have = zeroForOne ? a0 : a1;
+        if (amountIn > have) revert SwapTooLarge();
+        if (!_forOwner()) {
+            (uint160 sqrtNow,,,) = _pm().getSlot0(pos.key.toId());
+            _checkKeeperSwap(ShapesV4.swapNeed(lower, upper, pos.shape, a0, a1, sqrtNow, zeroForOne), amountIn, have);
+        }
         _countKeeperSwap(id);
         (uint256 spent, uint256 got) = _swap(pos, zeroForOne, amountIn, route);
         emit Swapped(id, zeroForOne, spent, got);
@@ -408,15 +450,9 @@ contract TidewellBundleVault is TidewellShapedBase {
         uint160 sqrtP = _checkPrice(id, pos);
         (uint256 f0, uint256 f1) = _collectFees(id, pos, true);
         (uint256 u0, uint256 u1) = _takeUnplaced(id);
-        if (bps == 10_000) {
-            // Everything goes back in (not what other positions of this vault wait for).
-            address c0 = Currency.unwrap(pos.key.currency0);
-            address c1 = Currency.unwrap(pos.key.currency1);
-            (f0, f1) = (_balance(c0) - _reserved(c0), _balance(c1) - _reserved(c1));
-        } else {
-            // The chosen share of the fees, plus what belongs in the position but is not in it yet.
-            (f0, f1) = ((f0 * bps) / 10_000 + u0, (f1 * bps) / 10_000 + u1);
-        }
+        // The chosen share of this position's fees (all of them at 100%), plus what belongs in the position but is not
+        // in it yet. Never the pair's other ready-to-claim balance: that belongs to the owner's other positions.
+        (f0, f1) = ((f0 * bps) / 10_000 + u0, (f1 * bps) / 10_000 + u1);
         _reinvest(id, pos, f0, f1, zeroForOne, amountIn, sqrtP, route);
     }
 
@@ -472,7 +508,7 @@ contract TidewellBundleVault is TidewellShapedBase {
         a0 += (f0 * pos.settings.compoundBps) / 10_000 + u0;
         a1 += (f1 * pos.settings.compoundBps) / 10_000 + u1;
 
-        (a0, a1) = _swapToRatio(id, pos, zeroForOne, amountIn, a0, a1, route);
+        (a0, a1) = _swapToRatioIn(id, pos, tickLower, tickUpper, zeroForOne, amountIn, a0, a1, route);
 
         (uint160 sqrtP,,,) = _pm().getSlot0(pos.key.toId());
         (uint256 newTokenId, uint256 used0, uint256 used1) =

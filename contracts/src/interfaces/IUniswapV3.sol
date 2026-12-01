@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: MIT
-pragma solidity ^0.8.26;
+pragma solidity 0.8.28;
 
 /// Minimal Uniswap v3 interfaces, matching the deployed contracts on Robinhood Chain.
 

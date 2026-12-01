@@ -103,6 +103,39 @@ library Shapes {
         }
     }
 
+    /// How much of the input token a swap needs to bring (a0, a1) to the shape's ratio at price sqrtP: the keeper's
+    /// swaps are capped at this plus a small margin (TidewellShapedBase._checkKeeperSwap). Zero when no swap is needed
+    /// in that direction.
+    function swapNeed(int24 lower, int24 upper, uint8 shape, uint256 a0, uint256 a1, uint160 sqrtP, bool zeroForOne)
+        internal
+        pure
+        returns (uint256)
+    {
+        uint256 n = bands(shape);
+        uint256 x;
+        uint256 y;
+        for (uint256 i; i < n; ++i) {
+            (int24 lo, int24 hi) = band(lower, upper, n, i);
+            (uint256 bx, uint256 by) = amounts(
+                sqrtP, TickMath.getSqrtPriceAtTick(lo), TickMath.getSqrtPriceAtTick(hi), uint128(weight(shape, i) * UNIT)
+            );
+            x += bx;
+            y += by;
+        }
+        // Everything valued in token1 at the pool price.
+        uint256 x1 = Math.mulDiv(Math.mulDiv(x, sqrtP, 1 << 96), sqrtP, 1 << 96);
+        if (x1 + y == 0) return 0;
+        uint256 v0 = Math.mulDiv(Math.mulDiv(a0, sqrtP, 1 << 96), sqrtP, 1 << 96);
+        uint256 total = v0 + a1;
+        if (zeroForOne) {
+            uint256 want0 = Math.mulDiv(total, x1, x1 + y);
+            if (v0 <= want0) return 0;
+            return Math.mulDiv(Math.mulDiv(v0 - want0, 1 << 96, sqrtP), 1 << 96, sqrtP);
+        }
+        uint256 want1 = Math.mulDiv(total, y, x1 + y);
+        return a1 > want1 ? a1 - want1 : 0;
+    }
+
     /// True when every band would get liquidity.
     function fits(uint128[] memory liq) internal pure returns (bool) {
         for (uint256 i; i < liq.length; ++i) {

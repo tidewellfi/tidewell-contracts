@@ -340,7 +340,7 @@ contract VaultTest is Test {
     function test_route_throughRouter() public {
         address p2 = deployCode("out/Permit2.sol/Permit2.json");
         MockRouter mr = new MockRouter(p2);
-        factory.setSwapper(address(new TidewellSwapper(address(factory), address(0xdead), p2, address(mr))));
+        factory.setSwapper(address(new TidewellSwapper(address(factory), address(0xdead), p2, address(mr), false)));
         uint256 id = _open();
         _trade(10);
         // Fair price: 1 WETH = 2,500 USDG. Swap 0.001 WETH (or USDG side) for about 2.49 USDG.

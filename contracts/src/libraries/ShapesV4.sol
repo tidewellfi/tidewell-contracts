@@ -148,6 +148,16 @@ library ShapesV4 {
         a1 = _balance(c1) - b1;
     }
 
+    /// How much of the input token a keeper swap may need for the range's ratio (Shapes.swapNeed), as an external
+    /// function so the vaults stay under the contract size limit.
+    function swapNeed(int24 lower, int24 upper, uint8 shape, uint256 a0, uint256 a1, uint160 sqrtP, bool zeroForOne)
+        external
+        pure
+        returns (uint256)
+    {
+        return Shapes.swapNeed(lower, upper, shape, a0, a1, sqrtP, zeroForOne);
+    }
+
     /// Total liquidity of all bands (0 when the position holds nothing any more).
     function liquidity(uint256 firstId, uint256 n, address posm) external view returns (uint256 total) {
         for (uint256 i; i < n; ++i) {

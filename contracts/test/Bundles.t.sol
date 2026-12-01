@@ -81,7 +81,6 @@ contract BundlesTest is Test {
         factory = new TidewellBundleFactory(
             address(this),
             TidewellBundleFactory.Addresses({
-                implementationV3: impl,
                 implementationV4: impl,
                 positionManager: address(0xdead),
                 uniswapFactory: address(0xdead),
@@ -95,7 +94,7 @@ contract BundlesTest is Test {
             address(sink)
         );
         factory.setOpenMode(true);
-        factory.setSwapper(address(new TidewellSwapper(address(factory), address(pm), permit2, address(mockRouter))));
+        factory.setSwapper(address(new TidewellSwapper(address(factory), address(pm), permit2, address(mockRouter), true)));
         bundler = new TidewellBundler(address(this), address(factory), address(usdg), address(tide));
         factory.setBundler(address(bundler));
 
@@ -865,5 +864,102 @@ contract BundlesTest is Test {
         bundler.withdraw(tideId, 1e18, none, true, 0);
         assertGt(tide.balanceOf(user), 0);
         _assertEmpty();
+    }
+
+    // ------------------------------------------------------------ audit fixes (ContractWolf, Nov 2026)
+
+    /// BUNDLER-SWAP-QUOTA: the owner's compounds through the bundler are the owner's, not keeper swaps.
+    function test_audit_ownerCompoundsNotKeeperSwaps() public {
+        _openUsdg(user, plainId, 20_000e6);
+        TidewellBundleVault v = _vault(user);
+        (, uint256[] memory ids) = bundler.holdingOf(address(v), plainId);
+        TidewellBundler.CompoundIn[] memory c = new TidewellBundler.CompoundIn[](2);
+        for (uint256 k; k < 6; ++k) {
+            _trade(3);
+            c[0] = TidewellBundler.CompoundIn(TickMath.MIN_SQRT_PRICE, TickMath.MAX_SQRT_PRICE, false, 1e3, "");
+            c[1] = TidewellBundler.CompoundIn(TickMath.MIN_SQRT_PRICE, TickMath.MAX_SQRT_PRICE, false, 1e3, "");
+            vm.prank(user);
+            bundler.compound(plainId, c); // more than KEEPER_SWAPS_PER_DAY in a day
+        }
+        (, uint8 cnt) = v.keeperSwaps(ids[0]);
+        assertEq(cnt, 0, "not counted as keeper swaps");
+    }
+
+    /// BUNDLE-DESYNC: a position the owner closed in the vault himself is skipped; when none are left the holding is
+    /// dropped and the bundle can be opened afresh.
+    function test_audit_closedLegSkippedThenFresh() public {
+        _openUsdg(user, plainId, 10_000e6);
+        TidewellBundleVault v = _vault(user);
+        (, uint256[] memory ids) = bundler.holdingOf(address(v), plainId);
+        vm.prank(user);
+        v.close(ids[1], 0, 0);
+        assertFalse(v.exists(ids[1]));
+        _trade(3);
+        TidewellBundler.CompoundIn[] memory c = new TidewellBundler.CompoundIn[](2);
+        c[0] = TidewellBundler.CompoundIn(TickMath.MIN_SQRT_PRICE, TickMath.MAX_SQRT_PRICE, false, 0, "");
+        c[1] = c[0];
+        vm.prank(user);
+        bundler.compound(plainId, c); // skips the closed one
+        vm.prank(user);
+        bundler.claim(plainId, new TidewellBundler.Swap[](0), false, 0, 0);
+        // Adding again opens a new position for the closed leg.
+        _openUsdg(user, plainId, 2_000e6);
+        (, uint256[] memory ids2) = bundler.holdingOf(address(v), plainId);
+        assertTrue(v.exists(ids2[0]) && v.exists(ids2[1]), "both legs live again");
+        assertEq(ids2[0], ids[0], "the live leg kept its position");
+        // Closing both in the vault: the bundler drops the holding on the next withdraw and the bundle opens fresh.
+        vm.startPrank(user);
+        v.close(ids2[0], 0, 0);
+        v.close(ids2[1], 0, 0);
+        bundler.withdraw(plainId, 0.5e18, new TidewellBundler.Swap[](0), false, 0);
+        vm.stopPrank();
+        (, uint256[] memory gone) = bundler.holdingOf(address(v), plainId);
+        assertEq(gone.length, 0, "holding dropped");
+        _openUsdg(user, plainId, 2_000e6);
+        (, uint256[] memory ids3) = bundler.holdingOf(address(v), plainId);
+        assertEq(ids3.length, 2, "opened afresh");
+        _assertEmpty();
+    }
+
+    /// CW-002 (2): one position gives at most MAX_MOVE_SHARE over a whole rebalance, not per move.
+    function test_audit_rebalanceCapPerRebalance() public {
+        _openUsdg(user, tideId, 20_000e6);
+        TidewellBundleVault v = _vault(user);
+        (, uint256[] memory ids) = bundler.holdingOf(address(v), tideId);
+        vm.warp(block.timestamp + 7 days);
+        _pokeAll(v, ids);
+        TidewellBundler.Move[] memory m = new TidewellBundler.Move[](2);
+        m[0] = TidewellBundler.Move({from: 2, to: 0, share: 0.4e18, swaps: new TidewellBundler.Swap[](0)});
+        m[1] = TidewellBundler.Move({from: 2, to: 1, share: 0.4e18, swaps: new TidewellBundler.Swap[](0)}); // 64% in all
+        vm.prank(keeper);
+        vm.expectRevert(TidewellBundler.BadAmount.selector);
+        bundler.rebalance(address(v), tideId, m);
+    }
+
+    /// SWAP-POOL-HOOK: the bundles' swapper never uses the factory's swap pool; keeper swaps stay in the bundle's pools.
+    function test_audit_bundleSwapperOwnPoolOnly() public view {
+        assertTrue(TidewellSwapper(payable(factory.swapper())).ownPoolOnly());
+    }
+
+    /// Copying the bundles and holdings of an earlier bundler into a new one (deploy of the fixed bundler).
+    function test_audit_migrateBundler() public {
+        _openUsdg(user, plainId, 10_000e6);
+        TidewellBundleVault v = _vault(user);
+        (, uint256[] memory ids) = bundler.holdingOf(address(v), plainId);
+        TidewellBundler nb = new TidewellBundler(address(this), address(factory), address(usdg), address(tide));
+        address[] memory vaults = new address[](1);
+        vaults[0] = address(v);
+        nb.migrate(address(bundler), vaults);
+        assertEq(nb.bundleCount(), bundler.bundleCount());
+        (, uint256[] memory ids2) = nb.holdingOf(address(v), plainId);
+        assertEq(ids2.length, ids.length);
+        assertEq(nb.legsOf(plainId).length, bundler.legsOf(plainId).length);
+        vm.expectRevert(TidewellBundler.AlreadyMigrated.selector);
+        nb.migrate(address(bundler), vaults);
+        // The new bundler takes over: the holder withdraws through it.
+        factory.setBundler(address(nb));
+        vm.prank(user);
+        nb.withdraw(plainId, 1e18, new TidewellBundler.Swap[](0), false, 0);
+        assertFalse(v.exists(ids[0]));
     }
 }
